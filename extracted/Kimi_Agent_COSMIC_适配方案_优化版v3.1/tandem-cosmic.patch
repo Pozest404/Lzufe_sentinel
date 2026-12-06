@@ -1,0 +1,1214 @@
+diff --git a/linux/backends/__init__.py b/linux/backends/__init__.py
+index 5aeb052..1eabf63 100644
+--- a/linux/backends/__init__.py
++++ b/linux/backends/__init__.py
+@@ -103,6 +103,7 @@ Adding a backend:
+ """
+ 
+ import importlib
++import os
+ from typing import NamedTuple
+ 
+ 
+@@ -121,6 +122,9 @@ class Entry(NamedTuple):
+ 
+ 
+ _REGISTRY = {
++    "cosmic": Entry("cosmic", "CosmicBackend",
++                    "COSMIC / wlroots (wlr-randr output or PipeWire fallback)",
++                    "COSMIC on Wayland"),
+     "hyprland": Entry("hyprland", "HyprlandBackend",
+                       "Hyprland (headless output + wf-recorder / portal)",
+                       "Hyprland"),
+@@ -180,13 +184,21 @@ def supported_desktops():
+ 
+ 
+ def create(name, args):
+-    """A backend instance for `name` ("auto" or None: detect())."""
++    """A backend instance for `name` ("auto" or None: detect()).
++
++    There is no hard desktop whitelist exit. When nothing claims the session
++    but it is a Wayland session, the COSMIC/wlroots compatibility backend gets a
++    chance to enumerate existing PipeWire outputs; it still fails with a clear
++    setup error if it cannot capture anything.
++    """
+     if name in (None, "auto"):
+         name = detect()
++        if name is None and os.environ.get("WAYLAND_DISPLAY"):
++            name = "cosmic"
+     entry = _REGISTRY.get(name)
+     if entry is None:
+-        raise SystemExit(f"unsupported desktop: run {supported_desktops()}. "
+-                         "Use --backend to force one.")
++        raise RuntimeError(f"unknown backend {name!r}; available: "
++                           f"{', '.join(NAMES) or 'none'}")
+     return getattr(_MODULES[name], entry.class_name)(args)
+ 
+ 
+diff --git a/linux/backends/cosmic.py b/linux/backends/cosmic.py
+new file mode 100644
+index 0000000..a0c8130
+--- /dev/null
++++ b/linux/backends/cosmic.py
+@@ -0,0 +1,549 @@
++"""
++cosmic.py - COSMIC / wlroots-style backend.
++
++Mode A (auto): use wlr-randr to configure an existing wlroots headless output,
++then capture it with wf-recorder. Important boundary: stock wlr-randr cannot
++create outputs; it configures outputs that already exist. Creation of a
++HEADLESS-* output must be done by the compositor or a compositor-specific tool.
++If no suitable output exists, setup() raises and tandemd falls back to Mode B.
++
++Mode B (compat): do not create a monitor. Enumerate existing PipeWire video
++source nodes (normally from an already-running screen-share / screencast), let
++the user choose one (--pipewire-node, or an interactive prompt when the daemon
++is attached to a terminal), then only capture -> H.264 -> stream -> forward
++touch. This mode never changes the monitor layout.
++
++Touch/keyboard/pointer use /dev/uinput, the same generic devices the Hyprland
++backend uses. This is not compositor-private input injection. On COSMIC, if an
++absolute uinput touchscreen is not confined to the selected output, use libei
++(see docs below) as the replacement input path; that is intentionally not
++implemented here because COSMIC/libei support varies by release.
++"""
++
++import json
++import os
++import select
++import shutil
++import subprocess
++import sys
++import threading
++import time
++
++import colour
++import uinput_touch
++from . import gstreamer
++from .layout import valid_scale  # noqa: F401
++from . import hyprland as wl
++
++ENCODER_CHOICES = wl.ENCODER_CHOICES
++
++
++def log(*a):
++    try:
++        print("[tandemd]", *a, file=sys.stderr, flush=True)
++    except (OSError, ValueError):
++        pass
++
++
++def _run(argv, timeout=8):
++    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
++
++
++def _outputs():
++    """Parse wlr-randr --json; [] when unavailable."""
++    if not shutil.which("wlr-randr"):
++        return []
++    try:
++        r = _run(["wlr-randr", "--json"])
++        if r.returncode != 0:
++            return []
++        data = json.loads(r.stdout or "[]")
++        return data if isinstance(data, list) else []
++    except Exception:
++        return []
++
++
++def _pw_nodes():
++    """Existing PipeWire video source nodes, best effort via pw-dump."""
++    if not shutil.which("pw-dump"):
++        return []
++    try:
++        r = _run(["pw-dump"], timeout=8)
++        data = json.loads(r.stdout or "[]")
++    except Exception:
++        return []
++    out = []
++    for item in data:
++        if not isinstance(item, dict):
++            continue
++        if item.get("type") != "PipeWire:Interface:Node":
++            continue
++        props = item.get("info", {}).get("props", {}) or {}
++        if props.get("media.class") not in ("Stream/Output/Video",
++                                            "Video/Source"):
++            continue
++        node_id = item.get("id")
++        if node_id is None:
++            continue
++        try:
++            node_id = int(node_id)
++        except (TypeError, ValueError):
++            # A malformed pw-dump entry must not abort the whole enumeration.
++            continue
++        name = props.get("node.name") or props.get("media.name") or str(node_id)
++        desc = props.get("node.description") or props.get("media.name") or name
++        out.append({"id": node_id, "name": str(name),
++                    "description": str(desc)})
++    # De-duplicate by id: pw-dump can list the same node under both a
++    # "Video/Source" and an "Stream/Output/Video" classification.
++    seen = set()
++    unique = []
++    for n in out:
++        if n["id"] not in seen:
++            seen.add(n["id"])
++            unique.append(n)
++    return unique
++
++
++def session_confidence():
++    desk = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
++    if "cosmic" in desk:
++        # Mode B works without wlr-randr, so do not gate detection on it.
++        return 4
++    if os.environ.get("WAYLAND_DISPLAY") and any(
++            k in desk for k in ("sway", "river", "labwc", "wlroots", "wayfire")):
++        return 2
++    return 0
++
++
++def session_problem():
++    if not os.environ.get("WAYLAND_DISPLAY"):
++        return ["COSMIC/wlroots mode needs a Wayland session (WAYLAND_DISPLAY)."]
++    return None
++
++
++def describe_primary_monitor():
++    for o in _outputs():
++        if o.get("enabled") and not str(o.get("name", "")).startswith("HEADLESS"):
++            mode = o.get("mode", {})
++            return (f"{o.get('name')}  {mode.get('width')}x{mode.get('height')}"
++                    f"@{mode.get('refresh')}  scale {o.get('scale', 1)}")
++    return None
++
++
++def remove_leftover_output(output_name):
++    # Mode A never creates outputs with stock wlr-randr, so there is normally
++    # nothing to remove. Disable ours if it still exists.
++    try:
++        for o in _outputs():
++            if o.get("name") == output_name and o.get("enabled"):
++                _run(["wlr-randr", "--output", output_name, "--off"], timeout=5)
++                return
++    except Exception:
++        pass
++
++
++def _output_box(output):
++    """(x, y, w, h) in layout pixels for one wlr-randr output.
++
++    wlr-randr reports x/y in layout coordinates and the mode in physical
++    pixels; dividing by scale converts the size back to layout pixels.
++    """
++    scale = output.get("scale", 1) or 1
++    mode = output.get("mode", {}) or {}
++    return (int(output.get("x", 0)), int(output.get("y", 0)),
++            int(int(mode.get("width", 0)) / scale),
++            int(int(mode.get("height", 0)) / scale))
++
++
++def _layout_box(boxes):
++    """Bounding box (x, y, w, h) enclosing every (x, y, w, h) in `boxes`."""
++    if not boxes:
++        return 0, 0, 0, 0
++    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
++            max(b[0] + b[2] for b in boxes),
++            max(b[1] + b[3] for b in boxes))
++
++
++def touch_setup_problem():
++    return uinput_touch.uinput_setup_problem()
++
++
++def encoder_choices():
++    return ENCODER_CHOICES
++
++
++class CosmicBackend:
++    name = "cosmic"
++    honors_keep_output = False
++
++    def __init__(self, args):
++        self.a = args
++        self.proc = None
++        self.stream = None
++        self.node = getattr(args, "pipewire_node", None)
++        # An explicit node or prompt is an unambiguous request for mode B:
++        # do not spend a setup cycle reconfiguring a wlr-randr output we
++        # will never capture from. Mode A needs both wlr-randr and wf-recorder.
++        self._forced_b = (self.node is not None
++                          or getattr(args, "pipewire_prompt", False))
++        self.mode = ("B" if (self._forced_b
++                             or not shutil.which("wlr-randr")
++                             or not shutil.which("wf-recorder")) else "A")
++        self.output = getattr(args, "output", None) or "HEADLESS-1"
++        self._working = None
++        self._working_plain = False
++        self._selector = gstreamer.EncoderSelector(args, "COSMIC")
++
++    @staticmethod
++    def missing():
++        # Mode B is possible without wlr-randr/wf-recorder, but it still needs
++        # GStreamer + PipeWire. Keep this list focused on hard requirements;
++        # setup() explains mode-specific failures clearly.
++        return list(gstreamer.missing_pipeline_tools()) + (
++            [] if shutil.which("pw-dump") else ["pw-dump"])
++
++    def setup(self):
++        if self.mode == "B":
++            self._setup_mode_b()
++            return
++        try:
++            self._setup_mode_a()
++        except Exception as e:
++            log(f"warning: COSMIC mode A failed ({e}); falling back to PipeWire "
++                "compatibility mode")
++            self.mode = "B"
++            self._setup_mode_b()
++
++    def _setup_mode_a(self):
++        a = self.a
++        outputs = _outputs()
++        me = next((o for o in outputs if o.get("name") == self.output), None)
++        if me is None:
++            raise RuntimeError(
++                f"output {self.output} does not exist; stock wlr-randr cannot "
++                "create wlroots outputs, only configure them. Create the output "
++                "with your compositor's own tool, or use mode B")
++        scale = valid_scale(a.width, a.height, a.scale)
++        pos = self._position_for(outputs, self.output, a.side, a.width,
++                                 a.height, scale)
++        cmd = ["wlr-randr", "--output", self.output,
++               "--mode", f"{a.width}x{a.height}@{a.fps}",
++               "--pos", f"{pos[0]},{pos[1]}", "--scale", str(scale)]
++        r = _run(cmd, timeout=8)
++        if r.returncode != 0:
++            raise RuntimeError("wlr-randr rejected the mode/placement: "
++                               + (r.stderr or r.stdout or "no output").strip())
++        log(f"COSMIC mode A: configured {self.output} at "
++            f"{a.width}x{a.height}@{a.fps} scale {scale:g}")
++
++    def _setup_mode_b(self):
++        nodes = _pw_nodes()
++        if not nodes:
++            raise RuntimeError(
++                "no existing PipeWire video outputs were found (pw-dump). "
++                "Start a COSMIC screen share/screencast for the output you want, "
++                "or install/create a wlroots headless output for mode A")
++        if self.node is None and getattr(self.a, "pipewire_prompt", False) \
++                and sys.stdin.isatty():
++            print("Select a PipeWire output to capture:")
++            for i, n in enumerate(nodes, 1):
++                print(f"  {i}. {n['id']}: {n['description']} [{n['name']}]")
++            choice = input(f"1-{len(nodes)} [1]: ").strip() or "1"
++            try:
++                self.node = nodes[int(choice) - 1]["id"]
++            except Exception as e:
++                raise RuntimeError(f"invalid PipeWire output choice: {choice}") from e
++        if self.node is None:
++            if len(nodes) == 1:
++                self.node = nodes[0]["id"]
++                log(f"COSMIC mode B: using the only PipeWire output "
++                    f"{self.node} ({nodes[0]['description']})")
++            else:
++                names = ", ".join(f"{n['id']}:{n['description']}" for n in nodes[:5])
++                raise RuntimeError(
++                    "several PipeWire outputs exist; choose one with "
++                    f"--pipewire-node. Available: {names}")
++        else:
++            try:
++                self.node = int(self.node)
++            except (TypeError, ValueError):
++                raise RuntimeError(
++                    f"invalid --pipewire-node {self.node!r}: expected a "
++                    "numeric PipeWire node id (see pw-dump)") from None
++        log(f"COSMIC mode B: capturing existing PipeWire node {self.node}")
++
++    @staticmethod
++    def _position_for(outputs, own, side, width, height, scale):
++        enabled = [o for o in outputs if o.get("enabled")]
++        boxes = []
++        for o in enabled:
++            if o.get("name") == own:
++                continue
++            x, y = int(o.get("x", 0)), int(o.get("y", 0))
++            w = int(o.get("mode", {}).get("width", 0) / (o.get("scale", 1) or 1))
++            h = int(o.get("mode", {}).get("height", 0) / (o.get("scale", 1) or 1))
++            boxes.append((x, y, w, h))
++        if not boxes:
++            return 0, 0
++        if side == "left":
++            x = min(b[0] for b in boxes) - width
++            y = min(b[1] for b in boxes)
++        elif side == "up":
++            x = min(b[0] for b in boxes)
++            y = min(b[1] for b in boxes) - height
++        elif side == "down":
++            x = min(b[0] for b in boxes)
++            y = max(b[1] + b[3] for b in boxes)
++        else:
++            x = max(b[0] + b[2] for b in boxes)
++            y = min(b[1] for b in boxes)
++        return int(round(x / scale)), int(round(y / scale))
++
++    def _candidates(self):
++        a = self.a
++        req = a.encoder if a.encoder.startswith(("h264_", "hevc_", "libx26",
++                                                   "libopenh264")) else "auto"
++        cands = wl.encoder_candidates(req, a.device)
++        if a.codec == "hevc":
++            cands = [c for c in cands if c[0] not in (wl.XDPH_NVENC, "libopenh264")]
++        if self._working:
++            cands.sort(key=lambda c: self._key(c) != self._working)
++        return cands
++
++    @staticmethod
++    def _key(cand):
++        encoder, device, env, _ = cand
++        return encoder, device, tuple(sorted(env.items()))
++
++    def start_capture(self):
++        self.stop_capture()
++        if self.mode == "B":
++            try:
++                self.proc, self.stream = self._selector.start(self.node)
++                return self.stream
++            except Exception as e:
++                raise RuntimeError(
++                    f"capture of PipeWire node {self.node} failed: {e}") from e
++        a = self.a
++        tried = []
++        candidates = self._candidates()   # compute once; sorting must be stable
++        last = len(candidates) - 1
++        for i, cand in enumerate(candidates):
++            encoder, device, env, desc = cand
++            if a.codec == "hevc":
++                encoder = encoder.replace("h264_", "hevc_").replace("264", "265")
++            log(f"encoder: {desc}")
++            tried.append(desc)
++            proven = self._key(cand) == self._working
++            for plain in ([self._working_plain] if proven else [False, True]):
++                try:
++                    self._spawn_wf(encoder, device, env, plain)
++                except Exception as e:
++                    log(f"encoder {encoder} could not start ({e})")
++                    self.stop_capture()
++                    continue
++                problem = self._fails_to_start()
++                if not problem or (problem == "silent" and (proven or i == last)):
++                    self._working = self._key(cand)
++                    self._working_plain = plain
++                    return self.stream
++                self.stop_capture()
++                if not plain:
++                    log(f"encoder {encoder} failed with BT.709 colour; retrying plain")
++            log(f"encoder {encoder} failed; trying next")
++        raise RuntimeError(f"no working {a.codec.upper()} encoder (tried: "
++                           f"{'; '.join(tried) or 'none'})")
++
++    def _spawn_wf(self, encoder, device, env, plain_colour=False):
++        a = self.a
++        cmd = ["wf-recorder", "-o", self.output, "-c", encoder]
++        if device:
++            cmd += ["-d", device]
++        if not encoder.endswith(("_vaapi", "_nvenc")):
++            cmd += ["-x", "yuv420p"]
++        if not plain_colour:
++            cmd += colour.wf_recorder_args(encoder)
++        for p in wl.encoder_params(encoder, a):
++            cmd += ["-p", p]
++        if "buffrate" in wl.wf_recorder_flags():
++            cmd += ["-B", str(a.fps)]
++        cmd += [f"--muxer={'hevc' if a.codec == 'hevc' else 'h264'}",
++                "-f", "/dev/stdout"]
++        log("capture cmd: " + " ".join(cmd))
++        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
++                                     stdout=subprocess.PIPE,
++                                     stderr=subprocess.PIPE, bufsize=0,
++                                     env={**os.environ, **env},
++                                     preexec_fn=wl._die_with_parent)
++        self.stream = self.proc.stdout
++        threading.Thread(target=self._wf_log, args=(self.proc,),
++                         daemon=True).start()
++
++    def _stopping(self):
++        return bool(getattr(self, "stop_requested", None) and
++                    self.stop_requested())
++
++    def _fails_to_start(self, grace=4.0):
++        p = self.proc
++        end = time.time() + grace
++        while time.time() < end:
++            if p.poll() is not None:
++                return "exited"
++            if self._stopping():
++                return None
++            r, _, _ = select.select([self.stream], [], [], 0.1)
++            if r:
++                time.sleep(0.2)
++                return "exited" if p.poll() is not None else None
++        log(f"no output after {grace:g}s")
++        return "silent"
++
++    def _wf_log(self, proc):
++        for raw in proc.stderr:
++            line = raw.decode("utf-8", "replace").split("\r")[-1].strip()
++            if line:
++                log("wf: " + line)
++
++    def capabilities(self):
++        """Structured report of what this session can actually do.
++
++        Surfaces mode A/B readiness and the libei fallback state in one place
++        so diagnostics (and the TUI) don't have to re-derive it.
++        """
++        try:
++            import libei_input
++            libei = libei_input.probe()
++        except Exception as e:              # probing must never break startup
++            libei = {"usable": False, "reason": f"probe failed: {e}"}
++        return {
++            "mode": self.mode,
++            "wlr_randr": bool(shutil.which("wlr-randr")),
++            "wf_recorder": bool(shutil.which("wf-recorder")),
++            "pw_dump": bool(shutil.which("pw-dump")),
++            "uinput": uinput_touch.uinput_access_problem() is None,
++            "libei": libei,
++        }
++
++    def create_touch_surface(self):
++        problem = uinput_touch.uinput_access_problem()
++        if problem:
++            # Honest fallback guidance: say exactly whether libei could be an
++            # alternative here, rather than leaving the user at a dead end.
++            try:
++                import libei_input
++                extra = libei_input.status_line()
++            except Exception:
++                extra = "libei status unavailable"
++            raise RuntimeError(f"{problem}; run tandem on the computer and "
++                               f"press t. Alternate input: {extra}")
++        surface = uinput_touch.VirtualTouchscreen(self.a.width, self.a.height)
++        if self.mode == "A":
++            surface.description += f" (uinput; map to {self.output} in COSMIC if needed)"
++        else:
++            surface.description += " (uinput; absolute mapping depends on COSMIC output rules)"
++        return surface
++
++    def create_pointer(self):
++        import uinput_pointer
++        problem = uinput_touch.uinput_access_problem()
++        if problem:
++            raise RuntimeError(f"{problem}; run tandem on the computer and press t")
++
++        if self.mode == "B":
++            # Mode B captures an existing PipeWire stream, so there is no
++            # virtual output to map onto. We still offer a pointer: use the
++            # live wlr-randr layout when available, otherwise fall back to a
++            # desktop-sized coordinate space at the origin. The phone already
++            # sees that same stream, so absolute coordinates remain intuitive.
++            def geometry():
++                outputs = [o for o in _outputs() if o.get("enabled")]
++                if outputs:
++                    boxes = [_output_box(o) for o in outputs]
++                    return _layout_box(boxes), boxes[0]
++                box = (0, 0, max(1, self.a.width), max(1, self.a.height))
++                log("COSMIC mode B: no wlr-randr layout; pointer maps to "
++                    f"{self.a.width}x{self.a.height} at origin")
++                return box, box
++
++            pointer = uinput_pointer.VirtualPointer(geometry)
++            pointer.description += (" (PipeWire compat; coordinates map to "
++                                    "the existing desktop)")
++            return pointer
++
++        # Mode A: absolute pointer over the real headless output we placed.
++        def geometry():
++            outputs = [o for o in _outputs() if o.get("enabled")]
++            me = next((o for o in outputs if o.get("name") == self.output), None)
++            if not me:
++                raise RuntimeError(f"{self.output} is not in the monitor layout")
++            boxes = [_output_box(o) for o in outputs]
++            return _layout_box(boxes), _output_box(me)
++
++        return uinput_pointer.VirtualPointer(geometry)
++
++    def create_keyboard(self):
++        import keyboard
++        problem = uinput_touch.uinput_access_problem()
++        if problem:
++            raise RuntimeError(f"{problem}; run tandem on the computer and press t")
++        # wlroots compositors usually follow the default XKB layout. If COSMIC
++        # exposes a specific configured layout through an input protocol, use it.
++        layout = os.environ.get("XKB_DEFAULT_LAYOUT", "")
++        variant = os.environ.get("XKB_DEFAULT_VARIANT", "")
++        return keyboard.VirtualKeyboard(keyboard.Keymap(layout=layout,
++                                                        variant=variant))
++
++    def apply_live(self, side, scale):
++        if self.mode == "B":
++            raise RuntimeError("PipeWire compatibility mode has no virtual monitor to move")
++        a = self.a
++        outputs = _outputs()
++        pos = self._position_for(outputs, self.output, side, a.width, a.height,
++                                 valid_scale(a.width, a.height, scale))
++        r = _run(["wlr-randr", "--output", self.output, "--pos",
++                  f"{pos[0]},{pos[1]}", "--scale", str(scale)], timeout=8)
++        if r.returncode != 0:
++            raise RuntimeError((r.stderr or r.stdout or "wlr-randr failed").strip())
++        log(f"moved {self.output} side={side} scale={scale}")
++
++    def resize(self, width, height):
++        if self.mode == "B":
++            raise RuntimeError("cannot resize an existing PipeWire output; create/choose another node")
++        self.a.width, self.a.height = width, height
++        self._setup_mode_a()
++        time.sleep(0.5)
++
++    def stop_capture(self):
++        p, self.proc = self.proc, None
++        if p and p.poll() is None:
++            if self.mode == "B":
++                # Mode B is a gstreamer-managed gst-launch (own session, its
++                # stderr already forwarded by gstreamer). Stop it exactly as
++                # GNOME/KDE do so EncoderSelector sees a clean SIGTERM/SIGKILL
++                # and keeps its remembered encoder for the next restart.
++                gstreamer.stop_pipeline(p)
++            else:
++                # Mode A is our own wf-recorder writing to /dev/stdout: drain
++                # the pipe while terminating so it can't block on a full pipe.
++                drain = threading.Thread(target=wl._discard,
++                                         args=(self.stream,), daemon=True)
++                p.terminate()
++                drain.start()
++                try:
++                    p.wait(timeout=2.0)
++                except subprocess.TimeoutExpired:
++                    p.kill()
++                    p.wait(timeout=2.0)
++                drain.join(timeout=0.5)
++        if self.stream:
++            try:
++                self.stream.close()
++            except OSError:
++                pass
++        self.stream = None
++
++    def teardown(self):
++        self.stop_capture()
++        if self.mode == "A":
++            remove_leftover_output(self.output)
+diff --git a/linux/core.py b/linux/core.py
+index 48aa018..326bb51 100644
+--- a/linux/core.py
++++ b/linux/core.py
+@@ -30,6 +30,7 @@ from urllib.parse import quote
+ 
+ import backends
+ import secure_link
++import uinput_touch
+ from backends import gstreamer
+ from backends import kwin_helper
+ from backends import hyprland as hypr_backend
+@@ -82,6 +83,7 @@ class Config:
+     # first. Either way the backend falls back to another encoder if that
+     # one can't start.
+     encoder: str = "auto"
++    pipewire_node: int | None = None  # COSMIC mode B: existing PipeWire node
+     codec: str = "h264"            # the app decodes h264
+     gop: int = 30                  # keyframe interval (frames)
+     transport: str = "usb"         # usb / wifi (preferred address in the QR)
+@@ -124,6 +126,8 @@ class Config:
+             "--port", str(self.port),
+             "--quality", self.quality,
+             "--encoder", self.encoder,
++        ] + (["--pipewire-node", str(self.pipewire_node)]
++             if self.pipewire_node is not None else []) + [
+             "--pairing-key-file", PAIRING_KEY_PATH,
+         ] + ([] if self.touch else ["--no-touch"]) \
+           + (["--fit-device"] if self.fit_device else [])
+@@ -367,6 +371,21 @@ _KWIN_HELPER_BUILD_ROWS = [
+ 
+ # (label, check, {distro: package}, required, purpose)
+ DEPS = {
++    "cosmic": [
++        ("wlr-randr", _bin("wlr-randr"),
++         {"arch": "wlr-randr", "debian": "wlr-randr", "fedora": "wlr-randr"},
++         False, "mode A: configures an existing wlroots headless output"),
++        ("wf-recorder", _bin("wf-recorder"),
++         {"arch": "wf-recorder", "debian": "wf-recorder", "fedora": "wf-recorder"},
++         False, "mode A: captures/configures the chosen output"),
++        ("pw-dump", _bin("pw-dump"),
++         {"arch": "pipewire", "debian": "pipewire-bin", "fedora": "pipewire"},
++         True, "mode B: enumerates existing PipeWire outputs"),
++    ] + _GSTREAMER_PIPELINE_ROWS + [
++        ("uinput", lambda: uinput_touch.uinput_access_problem() is None,
++         {"arch": None, "debian": None, "fedora": None}, False,
++         "touch forwarding (udev uaccess rule may be needed)"),
++    ],
+     "hyprland": [
+         ("hyprctl", _bin("hyprctl"), {"arch": "hyprland"}, True,
+          "Hyprland compositor (must be running)"),
+diff --git a/linux/libei_input.py b/linux/libei_input.py
+new file mode 100644
+index 0000000..d9c75d2
+--- /dev/null
++++ b/linux/libei_input.py
+@@ -0,0 +1,142 @@
++"""
++libei_input.py - capability probe and honest fallback for libei-based touch.
++
++COSMIC releases differ in how (or whether) they expose the EIS/libei input
++protocol. This module does NOT pretend to inject touch through libei: doing
++that needs a live EIS compositor endpoint, a libei connection and a frame
++loop, none of which can be assumed on a given COSMIC build. What it does
++provide is an accurate, testable answer to "could libei work here, and what
++is missing?" so the COSMIC backend can give the user a real next step
++instead of a dead end when /dev/uinput is unavailable.
++
++The library-side probe is best effort and never raises. Importing this module
++has no side effects beyond a few cached lookups.
++"""
++
++import ctypes
++import ctypes.util
++import shutil
++import subprocess
++
++# A short, stable status shape consumed by cosmic.create_touch_surface() and
++# by the tests. `usable` means: a library AND a Python binding are present.
++# Transport to a real compositor is still the caller's responsibility.
++_STATUS = None
++
++
++def _library():
++    """(name, path) of the first libei/libeis we can find, else (None, None)."""
++    for candidate in ("ei", "eis"):
++        path = ctypes.util.find_library(candidate)
++        if path:
++            return f"lib{candidate}.so.1", path
++    # find_library needs ldconfig; on a minimal system the soname may still be
++    # installed. Fall back to a direct dlopen of the common sonames.
++    for soname in ("libei.so.1", "libeis.so.1"):
++        try:
++            ctypes.CDLL(soname)
++            return soname, soname
++        except OSError:
++            continue
++    return None, None
++
++
++def _gi_binding():
++    """Name of an available GObject-EIS binding, or None.
++
++    Most distributions ship the C library without an 'Eis' typelib, so this
++    is genuinely optional and always wrapped.
++    """
++    try:
++        import gi
++        gi.require_version("Eis", "1.0")
++        from gi.repository import Eis  # noqa: F401
++        return "GObject.Eis-1.0"
++    except Exception:
++        return None
++
++
++def probe(refresh=False):
++    """Structured capability report. Cached unless `refresh=True`.
++
++    Keys: usable (bool), library (str|None), library_path (str|None),
++    binding (str|None), endpoint (str|None), reason (str|None).
++    """
++    global _STATUS
++    if _STATUS is not None and not refresh:
++        return dict(_STATUS)
++
++    lib, lib_path = _library()
++    binding = _gi_binding()
++    # libei reaches a compositor over a unix socket advertised via an env var
++    # (the EIS implementation sets this for its clients). Its presence is a
++    # strong hint a live endpoint exists; its absence does not prove there is
++    # none, so it is reported but never used to veto `usable`.
++    import os
++    endpoint = os.environ.get("EIS_SOCKET_PATH") or None
++
++    missing = []
++    if not lib:
++        missing.append("libei/libeis shared library")
++    if not binding:
++        missing.append("a GObject EIS binding (Eis-1.0 typelib)")
++    usable = lib is not None and binding is not None
++    reason = None if usable else "missing: " + ", ".join(missing)
++    _STATUS = {"usable": usable, "library": lib, "library_path": lib_path,
++               "binding": binding, "endpoint": endpoint, "reason": reason}
++    return dict(_STATUS)
++
++
++def status_line():
++    """One-line, user-facing summary of libei readiness (no exception)."""
++    s = probe()
++    if s["usable"]:
++        return (f"libei available ({s['library']} + {s['binding']}"
++                + (f", endpoint {s['endpoint']}" if s["endpoint"] else "")
++                + ")")
++    return "libei unavailable: " + (s["reason"] or "unknown reason")
++
++
++def problem():
++    """None when libei could be used, else a clear reason string.
++
++    Used by the COSMIC backend to tell the user what stands between them and
++    touch injection when uinput is not usable.
++    """
++    s = probe()
++    return s["reason"]
++
++
++class LibeiTouchscreen:
++    """Capability-checking stand-in for a libei EIS touch device.
++
++    Construction deliberately raises unless a library and binding exist, and
++    even then raises a clear NotImplementedError for actual injection: the
++    EIS connection/device/frame protocol needs a live compositor endpoint and
++    is intentionally not faked. Tests assert this contract, not a touch
++    stream. Keeping the class here gives a single, documented wiring point
++    for a future full implementation without pretending one exists today.
++    """
++
++    def __init__(self, width, height, name="tandem-eis-touch"):
++        self.description = f"libei EIS touchscreen '{name}' (experimental)"
++        status = probe()
++        if not status["usable"]:
++            raise RuntimeError("libei touch cannot be used here: "
++                               + (status["reason"] or "not available"))
++        raise NotImplementedError(
++            "libei touch injection requires a live EIS compositor endpoint "
++            "and is not implemented in this build; use /dev/uinput instead")
++
++
++def tool_hint():
++    """Install hint for the platform, best effort (used in docs/diagnostics)."""
++    # Existence of an executable is a weak but useful hint for package names.
++    if shutil.which("cosmic"):
++        return "install libei1 / gir1.2-eis-1.0 from your distribution"
++    return "install libei1 and gir1.2-eis-1.0 (names vary by distribution)"
++
++
++def _run(argv):
++    """Reserved for future endpoint discovery; kept importable and testable."""
++    return subprocess.run(argv, capture_output=True, text=True)
+diff --git a/linux/tandemd.py b/linux/tandemd.py
+old mode 100755
+new mode 100644
+index b8706e3..678a191
+--- a/linux/tandemd.py
++++ b/linux/tandemd.py
+@@ -1403,8 +1403,14 @@ def main():
+                     help="video codec (the app decodes h264)")
+     ap.add_argument("--encoder", default="auto",
+                     help="GNOME / KDE: GStreamer element (vah264enc, "
+-                         "x264enc, ...); Hyprland: h264_nvenc or h264_vaapi "
+-                         "(auto = the GPU the compositor renders on)")
++                         "x264enc, ...); Hyprland/COSMIC mode A: h264_nvenc "
++                         "or h264_vaapi (auto = best available)")
++    ap.add_argument("--pipewire-node", type=int, default=None,
++                    help="COSMIC compatibility mode: capture this existing "
++                         "PipeWire node instead of creating/configuring an output")
++    ap.add_argument("--pipewire-prompt", action="store_true",
++                    help="COSMIC compatibility mode: prompt for the PipeWire "
++                         "output when attached to a terminal")
+     ap.add_argument("--side", default="right",
+                     choices=("right", "left", "up", "down"),
+                     help="where the phone sits relative to the main screen")
+@@ -1486,7 +1492,12 @@ def main():
+         log(f"error: {e}")
+         sys.exit(1)
+ 
+-    backend = backends.create(args.backend, args)
++    try:
++        backend = backends.create(args.backend, args)
++    except RuntimeError as e:
++        # An unknown backend must be a clean setup error, not a traceback.
++        log(f"error: {e}")
++        sys.exit(1)
+     # Lets a backend cut a slow encoder start short when a stop comes in.
+     backend.stop_requested = stop_evt.is_set
+     missing = backend.missing()
+diff --git a/tests/test_backends_registry.py b/tests/test_backends_registry.py
+index 7765f83..14f9f8d 100644
+--- a/tests/test_backends_registry.py
++++ b/tests/test_backends_registry.py
+@@ -11,7 +11,7 @@ import unittest
+ from unittest import mock
+ 
+ import backends
+-from backends import gnome, hyprland
++from backends import cosmic, gnome, hyprland
+ 
+ HOOKS = ("session_confidence", "session_problem", "describe_primary_monitor",
+          "remove_leftover_output", "touch_setup_problem", "encoder_choices")
+@@ -24,13 +24,14 @@ def detect_with(env):
+ 
+ class RegistryTest(unittest.TestCase):
+     def test_names_are_in_display_order(self):
+-        self.assertEqual(backends.NAMES[:2], ("hyprland", "gnome"))
++        self.assertEqual(backends.NAMES[:2], ("cosmic", "hyprland"))
+         self.assertEqual(backends.NAMES, tuple(backends._REGISTRY))
+ 
+     def test_every_backend_module_is_loaded_and_reachable(self):
+         self.assertIs(backends.module("hyprland"), hyprland)
+         self.assertIs(backends.module("gnome"), gnome)
+         self.assertIs(backends.gnome, gnome)    # tui.py style access
++        self.assertIs(backends.module("cosmic"), cosmic)
+         self.assertIsNone(backends.module("sway"))
+         self.assertIsNone(backends.module(None))
+ 
+@@ -71,17 +72,17 @@ class RegistryTest(unittest.TestCase):
+             self.assertIsInstance(backends.create(None, args),
+                                   gnome.GnomeBackend)
+ 
+-    def test_create_unsupported_names_every_desktop(self):
+-        for name in ("sway", "auto"):
+-            with self.subTest(name=name), \
+-                    mock.patch.dict(os.environ, {}, clear=True), \
+-                    self.assertRaises(SystemExit) as raised:
+-                backends.create(name, mock.Mock())
+-            message = str(raised.exception)
+-            self.assertTrue(message.startswith("unsupported desktop: run "))
+-            self.assertTrue(message.endswith(". Use --backend to force one."))
+-            for entry in backends._REGISTRY.values():
+-                self.assertIn(entry.desktop, message)
++    def test_create_unknown_name_is_a_clear_error(self):
++        with mock.patch.dict(os.environ, {}, clear=True), \
++                self.assertRaises(RuntimeError) as raised:
++            backends.create("sway", mock.Mock())
++        self.assertIn("unknown backend", str(raised.exception))
++
++    def test_auto_without_wayland_is_a_clear_error(self):
++        with mock.patch.dict(os.environ, {}, clear=True), \
++                self.assertRaises(RuntimeError) as raised:
++            backends.create("auto", mock.Mock())
++        self.assertIn("unknown backend", str(raised.exception))
+ 
+     def test_supported_desktops_text(self):
+         with mock.patch.dict(backends._REGISTRY, {}, clear=True):
+@@ -98,6 +99,7 @@ class RegistryTest(unittest.TestCase):
+                          "Hyprland (headless output + wf-recorder / portal)")
+         self.assertEqual(backends.describe("gnome"),
+                          "GNOME / Mutter (virtual monitor + PipeWire)")
++        self.assertIn("COSMIC", backends.describe("cosmic"))
+         self.assertEqual(backends.describe(None), "unsupported desktop")
+         self.assertEqual(backends.describe("sway"), "unsupported desktop")
+ 
+@@ -140,8 +142,11 @@ class DetectTest(unittest.TestCase):
+ 
+     def test_unsupported(self):
+         self.assertIsNone(detect_with({}))
+-        self.assertIsNone(detect_with({"XDG_CURRENT_DESKTOP": "sway",
+-                                       "WAYLAND_DISPLAY": "wayland-1"}))
++
++    def test_sway_wayland_uses_cosmic_compat(self):
++        self.assertEqual(detect_with({"XDG_CURRENT_DESKTOP": "sway",
++                                    "WAYLAND_DISPLAY": "wayland-1"}),
++                         "cosmic")
+ 
+     def test_a_failing_hook_counts_as_no(self):
+         with mock.patch.object(hyprland, "session_confidence",
+diff --git a/tests/test_cosmic.py b/tests/test_cosmic.py
+new file mode 100644
+index 0000000..f227ae6
+--- /dev/null
++++ b/tests/test_cosmic.py
+@@ -0,0 +1,272 @@
++"""COSMIC backend: output/node parsing, mode selection and process cleanup.
++
++Focuses on the invariants the COSMIC adaptation adds on top of the shared
++backend contract: a malformed pw-dump must never abort enumeration, an
++explicit --pipewire-node must select mode B without touching wlr-randr, and
++mode B's gst-launch must be stopped the gstreamer way (SIGTERM/SIGKILL), not
++the wf-recorder drain path.
++"""
++
++import support  # noqa: F401  (must come first: sys.path + scratch HOME)
++
++import json
++import os
++import unittest
++from unittest import mock
++
++from backends import cosmic
++
++
++def make_args(**overrides):
++    args = mock.Mock()
++    args.pipewire_node = None
++    args.pipewire_prompt = False
++    args.output = None
++    args.width = 1920
++    args.height = 1080
++    args.fps = 60
++    args.scale = 1.0
++    args.side = "right"
++    args.encoder = "auto"
++    args.codec = "h264"
++    args.device = None
++    for key, value in overrides.items():
++        setattr(args, key, value)
++    return args
++
++
++def pw_dump(nodes):
++    return json.dumps([
++        {"type": "PipeWire:Interface:Node", "id": nid,
++         "info": {"props": {"media.class": cls,
++                            "node.name": name,
++                            "node.description": desc}}}
++        for nid, cls, name, desc in nodes
++    ])
++
++
++class PwNodesTest(unittest.TestCase):
++    def test_only_video_sources_are_kept(self):
++        dump = pw_dump([
++            (10, "Stream/Output/Video", "scast", "Screen cast"),
++            (11, "Stream/Output/Audio", "sink", "Audio"),
++            (12, "Video/Source", "v4l2", "Webcam"),
++        ])
++        with mock.patch.object(cosmic.shutil, "which", return_value="/usr/bin/pw-dump"), \
++                mock.patch.object(cosmic, "_run", return_value=mock.Mock(
++                    returncode=0, stdout=dump)):
++            nodes = cosmic._pw_nodes()
++        self.assertEqual([n["id"] for n in nodes], [10, 12])
++
++    def test_malformed_id_is_skipped_not_fatal(self):
++        dump = json.dumps([
++            {"type": "PipeWire:Interface:Node", "id": "not-an-int",
++             "info": {"props": {"media.class": "Stream/Output/Video"}}},
++            {"type": "PipeWire:Interface:Node", "id": 42,
++             "info": {"props": {"media.class": "Stream/Output/Video",
++                                "node.name": "good"}}},
++        ])
++        with mock.patch.object(cosmic.shutil, "which", return_value="/usr/bin/pw-dump"), \
++                mock.patch.object(cosmic, "_run", return_value=mock.Mock(
++                    returncode=0, stdout=dump)):
++            nodes = cosmic._pw_nodes()
++        self.assertEqual([n["id"] for n in nodes], [42])
++
++    def test_duplicate_node_ids_are_collapsed(self):
++        dump = pw_dump([
++            (7, "Stream/Output/Video", "a", "first"),
++            (7, "Video/Source", "a", "second classification"),
++        ])
++        with mock.patch.object(cosmic.shutil, "which", return_value="/usr/bin/pw-dump"), \
++                mock.patch.object(cosmic, "_run", return_value=mock.Mock(
++                    returncode=0, stdout=dump)):
++            nodes = cosmic._pw_nodes()
++        self.assertEqual([n["id"] for n in nodes], [7])
++
++    def test_missing_tool_is_empty(self):
++        with mock.patch.object(cosmic.shutil, "which", return_value=None):
++            self.assertEqual(cosmic._pw_nodes(), [])
++
++
++class ModeSelectionTest(unittest.TestCase):
++    def test_explicit_node_forces_mode_b_even_with_wlr_randr(self):
++        args = make_args(pipewire_node=9)
++        with mock.patch.object(cosmic.shutil, "which",
++                               side_effect=lambda t: "/usr/bin/" + t):
++            backend = cosmic.CosmicBackend(args)
++        self.assertEqual(backend.mode, "B")
++        self.assertTrue(backend._forced_b)
++
++    def test_explicit_prompt_forces_mode_b(self):
++        args = make_args(pipewire_prompt=True)
++        with mock.patch.object(cosmic.shutil, "which",
++                               side_effect=lambda t: "/usr/bin/" + t):
++            backend = cosmic.CosmicBackend(args)
++        self.assertEqual(backend.mode, "B")
++
++    def test_mode_a_needs_both_wlr_randr_and_wf_recorder(self):
++        args = make_args()
++        # wlr-randr present but wf-recorder absent -> must degrade to B.
++        with mock.patch.object(cosmic.shutil, "which",
++                               side_effect=lambda t: "/usr/bin/wlr-randr"
++                               if t == "wlr-randr" else None):
++            backend = cosmic.CosmicBackend(args)
++        self.assertEqual(backend.mode, "B")
++
++    def test_mode_a_when_both_tools_present(self):
++        args = make_args()
++        with mock.patch.object(cosmic.shutil, "which",
++                               side_effect=lambda t: "/usr/bin/" + t):
++            backend = cosmic.CosmicBackend(args)
++        self.assertEqual(backend.mode, "A")
++
++
++class SetupModeBTest(unittest.TestCase):
++    def _nodes(self):
++        return [{"id": 3, "name": "a", "description": "screen"}]
++
++    def test_single_node_auto_selected(self):
++        backend = cosmic.CosmicBackend(make_args())
++        with mock.patch.object(cosmic, "_pw_nodes", return_value=self._nodes()), \
++                mock.patch.object(cosmic.shutil, "which", return_value=None):
++            backend._setup_mode_b()
++        self.assertEqual(backend.node, 3)
++
++    def test_bad_explicit_node_is_a_clear_error(self):
++        backend = cosmic.CosmicBackend(make_args())
++        backend.node = "abc"
++        with mock.patch.object(cosmic, "_pw_nodes", return_value=self._nodes()):
++            with self.assertRaises(RuntimeError) as raised:
++                backend._setup_mode_b()
++        self.assertIn("--pipewire-node", str(raised.exception))
++
++    def test_no_nodes_explains_what_to_do(self):
++        backend = cosmic.CosmicBackend(make_args())
++        with mock.patch.object(cosmic, "_pw_nodes", return_value=[]):
++            with self.assertRaises(RuntimeError) as raised:
++                backend._setup_mode_b()
++        self.assertIn("no existing PipeWire video outputs", str(raised.exception))
++
++
++class LayoutHelperTest(unittest.TestCase):
++    def test_output_box_divides_by_scale(self):
++        box = cosmic._output_box({"x": 10, "y": 20, "scale": 2,
++                                  "mode": {"width": 3840, "height": 2160}})
++        self.assertEqual(box, (10, 20, 1920, 1080))
++
++    def test_layout_box_encloses_all(self):
++        boxes = [(0, 0, 1920, 1080), (1920, 0, 1280, 800)]
++        self.assertEqual(cosmic._layout_box(boxes), (0, 0, 3200, 1080))
++
++    def test_empty_layout_box(self):
++        self.assertEqual(cosmic._layout_box([]), (0, 0, 0, 0))
++
++
++class ModeBPointerTest(unittest.TestCase):
++    def test_mode_b_pointer_uses_wlr_layout(self):
++        backend = cosmic.CosmicBackend(make_args(pipewire_node=9))
++        self.assertEqual(backend.mode, "B")
++        outputs = [{"name": "eDP-1", "enabled": True, "x": 0, "y": 0,
++                    "scale": 1, "mode": {"width": 1920, "height": 1080}}]
++        fake_pointer = mock.Mock()
++        fake_pointer.description = ""
++        with mock.patch.object(cosmic, "uinput_touch") as uit, \
++                mock.patch.object(cosmic, "_outputs", return_value=outputs), \
++                mock.patch("uinput_pointer.VirtualPointer",
++                           return_value=fake_pointer) as ctor:
++            uit.uinput_access_problem.return_value = None
++            ptr = backend.create_pointer()
++        self.assertIs(ptr, fake_pointer)
++        geometry = ctor.call_args[0][0]
++        self.assertEqual(geometry(), ((0, 0, 1920, 1080), (0, 0, 1920, 1080)))
++        self.assertIn("PipeWire", ptr.description)
++
++    def test_mode_b_pointer_falls_back_to_size(self):
++        backend = cosmic.CosmicBackend(make_args(pipewire_node=9))
++        fake_pointer = mock.Mock()
++        fake_pointer.description = ""
++        with mock.patch.object(cosmic, "uinput_touch") as uit, \
++                mock.patch.object(cosmic, "_outputs", return_value=[]), \
++                mock.patch("uinput_pointer.VirtualPointer",
++                           return_value=fake_pointer) as ctor:
++            uit.uinput_access_problem.return_value = None
++            backend.create_pointer()
++        geometry = ctor.call_args[0][0]
++        self.assertEqual(geometry(), ((0, 0, 1920, 1080), (0, 0, 1920, 1080)))
++
++
++class CapabilitiesTest(unittest.TestCase):
++    def test_capabilities_report_shape(self):
++        backend = cosmic.CosmicBackend(make_args(pipewire_node=9))
++        with mock.patch.object(cosmic.shutil, "which", return_value=None), \
++                mock.patch.object(cosmic.uinput_touch,
++                                  "uinput_access_problem", return_value=None):
++            caps = backend.capabilities()
++        self.assertEqual(caps["mode"], "B")
++        for key in ("wlr_randr", "wf_recorder", "pw_dump", "uinput", "libei"):
++            self.assertIn(key, caps)
++        self.assertIn("usable", caps["libei"])
++
++    def test_touch_error_mentions_libei(self):
++        backend = cosmic.CosmicBackend(make_args(pipewire_node=9))
++        with mock.patch.object(cosmic.uinput_touch, "uinput_access_problem",
++                               return_value="no permission to use /dev/uinput"):
++            with self.assertRaises(RuntimeError) as raised:
++                backend.create_touch_surface()
++        self.assertIn("libei", str(raised.exception))
++
++
++class LibeiProbeTest(unittest.TestCase):
++    def test_probe_returns_stable_shape(self):
++        import libei_input
++        status = libei_input.probe(refresh=True)
++        for key in ("usable", "library", "library_path", "binding",
++                    "endpoint", "reason"):
++            self.assertIn(key, status)
++        self.assertIsInstance(status["usable"], bool)
++        if not status["usable"]:
++            self.assertTrue(status["reason"])
++
++    def test_usable_requires_both_library_and_binding(self):
++        import libei_input
++        with mock.patch.object(libei_input, "_library",
++                               return_value=("libei.so.1", "/lib/libei.so.1")), \
++                mock.patch.object(libei_input, "_gi_binding",
++                                  return_value=None):
++            status = libei_input.probe(refresh=True)
++        self.assertFalse(status["usable"])
++        self.assertIn("binding", status["reason"])
++
++    def test_libei_touch_raises_clearly_without_support(self):
++        import libei_input
++        with mock.patch.object(libei_input, "probe", return_value={
++                "usable": False, "reason": "missing: libei library"}):
++            with self.assertRaises(RuntimeError) as raised:
++                libei_input.LibeiTouchscreen(1920, 1080)
++        self.assertIn("missing: libei library", str(raised.exception))
++
++
++class StopCaptureTest(unittest.TestCase):
++    def test_mode_b_uses_gstreamer_stop_pipeline(self):
++        backend = cosmic.CosmicBackend(make_args(pipewire_node=9))
++        self.assertEqual(backend.mode, "B")
++        proc = mock.Mock()
++        proc.poll.return_value = None
++        backend.proc = proc
++        backend.stream = mock.Mock()
++        with mock.patch.object(cosmic.gstreamer, "stop_pipeline") as stop:
++            backend.stop_capture()
++        stop.assert_called_once_with(proc)
++        self.assertIsNone(backend.proc)
++        self.assertIsNone(backend.stream)
++
++    def test_stop_is_idempotent(self):
++        backend = cosmic.CosmicBackend(make_args(pipewire_node=9))
++        with mock.patch.object(cosmic.gstreamer, "stop_pipeline") as stop:
++            backend.stop_capture()
++            backend.stop_capture()
++        stop.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_integration.py b/tests/test_integration.py
+index ce7ef5f..575775f 100644
+--- a/tests/test_integration.py
++++ b/tests/test_integration.py
+@@ -88,11 +88,11 @@ class KdePackageRowsTest(unittest.TestCase):
+ class DesktopListTest(unittest.TestCase):
+     def test_unsupported_message_names_every_desktop(self):
+         text = backends.supported_desktops()
+-        for desktop in ("Hyprland", "GNOME", "KDE Plasma"):
++        for desktop in ("COSMIC", "Hyprland", "GNOME", "KDE Plasma"):
+             self.assertIn(desktop, text)
+ 
+     def test_tui_backend_choices(self):
+-        self.assertEqual(list(backends.NAMES), ["hyprland", "gnome", "kde"])
++        self.assertEqual(list(backends.NAMES), ["cosmic", "hyprland", "gnome", "kde"])
+ 
+ 
+ class BetaLabelTest(unittest.TestCase):
